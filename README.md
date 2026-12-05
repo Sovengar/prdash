@@ -270,6 +270,15 @@ The notices name the mode both when starting (`merge (rebase) in progress…`) a
 when finishing (`merge (squash) ok · branch deleted`), because without that a
 "merge ok" says nothing about what was done.
 
+**A fixup commit gates the modes that would keep it.** The item carries the
+commit subjects the forge returned (`fixupCommits` on GitHub, `commits` on
+GitLab); a head with `fixup!` / `squash!` / `amend!` commits still merges with
+`s`, because squash folds them into one commit. `r` and `m` are refused with a
+notice that names the count and suggests autosquashing first. When the forge did
+not return the commit list the gate stays quiet: not knowing is not the same as
+having fixups.
+
+
 ### The merge also names whether the branch is deleted
 
 The second of the two things the merge decides is whether to **ask** for the
@@ -653,19 +662,26 @@ there are no link handlers; for the second one, jump to the prdash pane and pres
 `make mutate-diff`, the coverage gate is `make coverage-check`):
 
 ```sh
-make check   # build + lint + test (never installs)
-make test    # go build ./... && go vet ./... && gofmt check && go test -race -count=1 ./...
-make lint    # go vet + gofmt + golangci-lint v2.13.2 (pinned, via go run)
-make fmt     # formats the code
-make print   # checks the pipeline without the TUI
+make check          # build + lint + test + acceptance smoke (never installs)
+make pre-push       # the whole CI commit stage, in CI order
+make test           # go build ./... && go vet ./... && gofmt check && go test -race -count=1 ./...
+make lint           # go vet + gofmt + golangci-lint v2.13.2 (pinned, via go run)
+make smoke          # acceptance stage on the built binary (scripts/smoke.sh)
+make hooks          # enables the versioned .githooks/ in this clone
+make watch-ci       # blocks until the remote CI verdict: 0 green, 1 red, 2 unknown
+make fmt            # formats the code
+make print          # checks the pipeline without the TUI
 ```
 
-CI: `.github/workflows/ci.yml` runs on every PR, on push to `main` and by hand —
-**Lint**, **Test** (with a coverage gate: 100% of the diff, total against
-`scripts/coverage-floor`) and **Mutation** (blocking gate over the diff's
-surviving mutants, measured and decided by `scripts/mutate.sh`);
-`.github/workflows/ci-fast.yml` runs on every commit of a branch (build + unit
-tests, advisory — never a required check).
+CI is **one** workflow, `.github/workflows/ci.yml`, on every branch push, every PR
+and by hand: **Lint**, **Test** (builds the binary first, then the suite, then
+`scripts/smoke.sh bin/prdash` on that binary, then a coverage gate that enforces
+100% of the diff and only *prints* the total) and **Mutation** (blocking gate over
+the diff's surviving mutants, measured and decided by `scripts/mutate.sh`; PRs
+only). `.github/workflows/release.yml` publishes a `v*` tag: cross-compiled
+archives plus `checksums.txt`, refusing a tag that is not on `main` and a version
+that already exists. The decisions are in
+[ADR 0015](docs/adr/0015-one-ci-pipeline.md).
 
 Design: `docs/planning/archive/0001-mvp/` (plan, expected behaviour, context,
 closing summary); permanent decisions in `docs/adr/`; the Herdr integration

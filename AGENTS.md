@@ -29,7 +29,12 @@ make build         # builds ./bin/prdash
 make install       # installs into ~/.local/bin/prdash
 make test          # full gate: go build + go vet + gofmt + go test -race
 make lint          # go vet + gofmt + golangci-lint v2.13.2 (pinned, via go run)
-make check         # build + lint + test: the local gate equivalent to ci.yml
+make check         # build + lint + test + smoke: the local gate equivalent to ci.yml
+make smoke         # acceptance stage on the built binary (scripts/smoke.sh)
+make pre-push      # the whole commit stage in CI order: build, lint, suite, smoke, coverage
+make hooks         # git config core.hooksPath .githooks (versioned, opt-in hooks)
+make coverage-check # diff coverage at 100% (the total is printed, never enforced)
+make watch-ci      # blocks until the remote CI verdict; exits 0 green / 1 red / 2 could not watch
 make run           # opens the TUI with go run
 make print         # --print mode, no TUI (to check the pipeline)
 make mutate-diff   # mutation testing scoped to the diff vs main (advisory)
@@ -73,35 +78,54 @@ Two workflows, same skeleton as dbx/gitdash/tsk/vroom: no `paths`, minimal
 permissions, `concurrency` with cancellation off `main`, `ubuntu-24.04` and
 actions pinned by SHA. Three required checks: `Lint`, `Test` and `Mutation`.
 
-### `CI` (`.github/workflows/ci.yml`) — every PR, and pushes to `main`
+### `CI` (`.github/workflows/ci.yml`) — every push, every branch, and every PR
 
-The gate. `Mutation` is a job of this file: two jobs, `Lint` ∥ `Test`, plus the
-mutation job on PRs. Runs on every `pull_request`, on push to `main`, and
-manually (`workflow_dispatch`).
+**One** pipeline. There is no second "fast" workflow: a push to a branch with no
+PR gets the same signal as a push to a branch with one, and two workflows would
+be two check lists that drift. The trigger is `push: branches: ['**']` plus
+`pull_request` (with `ready_for_review`) plus `workflow_dispatch`; tags are
+excluded because `release.yml` owns them.
 
-- **Lint**: `make lint` = `vet` + `fmt-check` (gofmt) + golangci-lint **v2.13.2**
-  pinned in the Makefile, run with `go run` (no global binary). There is no
-  `.golangci.yml`, so it applies the default set (errcheck, govet, ineffassign,
-  staticcheck, unused). The `Makefile` is part of the module cache key so that
-  bumping the version does not reuse old modules.
-- **Test**: `go test -race -count=1 -covermode=atomic -coverprofile=coverage.out
-  ./...` — the suite is self-contained (git fixtures in `t.TempDir()` via
-  `internal/testutil`, fake adapters), so it does not need `gh`/`glab`/`herdr`/
-  `git-sim` in the PATH. `-count=1` disables the test cache: with the build cache
-  restored, a cached `ok` can never let a failure through.
-- **Coverage gate**: `scripts/diff-coverage.sh` — the PR's **diff at 100%** and
-  the **total against `scripts/coverage-floor`** (100.00, can only go up). The
-  base is the explicit merge-base, hence `fetch-depth: 0`.
+The `concurrency` group is keyed on the **branch** (`head_ref || ref`), not on
+the ref, so the push run and the PR run of the same branch cancel each other;
+`main` is exempt.
 
-### `CI fast` (`.github/workflows/ci-fast.yml`) — every commit on a branch
+- **Lint**: `make lint` = `vet` + `fmt-check` (gofmt) + golangci-lint
+  **v2.13.2** pinned in the Makefile, run with `go run` (no global binary).
+  There is a `.golangci.yml`, so the repo's set applies. The `Makefile` is part
+  of the module cache key so that bumping the version does not reuse old modules.
+- **Test**, in this order and on one runner: `make build` (**build first**) →
+  `go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...` →
+  `scripts/smoke.sh bin/prdash` (acceptance on the artifact that was just built)
+  → coverage gate → upload of `bin/prdash` as the run's artifact.
+  The suite is self-contained (git fixtures in `t.TempDir()` via
+  `internal/testutil`, fake adapters), so it does not need
+  `gh`/`glab`/`herdr`/`git-sim` in the PATH. `-count=1` disables the test
+  cache: with the build cache restored, a cached `ok` can never let a failure
+  through.
+- **Acceptance smoke**: `scripts/smoke.sh <binary>` runs the real binary in a
+  throwaway XDG tree with stub forge CLIs, and asserts both ways — the three
+  inbox sections print, an unreachable forge warns instead of aborting, an unknown
+  flag / unknown subcommand / foreign path / terminal-less TUI exit non-zero.
+  Seconds, not minutes; a red is a contract break, not a compile error.
+- **Coverage gate**: `scripts/diff-coverage.sh` — the PR's **diff at 100%** against
+  the explicit merge-base (hence `fetch-depth: 0`). The project total is printed
+  and **never enforced**: there is no `scripts/coverage-floor` anymore, because a
+  floor on a total goes stale and then fails a green tree (rubric C3).
 
-Build + unit tests, no lint, no mutation. **Not required**: a red never blocks a
-merge and a green never authorises one. Its 10m ceiling is for a cold runner, not
-for the ~40s the suite takes warm.
+### `Release` (`.github/workflows/release.yml`) — a tag is the only trigger
+
+`on: push: tags: ['v*']` (plus `workflow_dispatch` with an existing tag). It
+refuses a tag that is not reachable from the default branch and a release that
+already exists (published versions are immutable), cross-compiles
+linux/darwin × amd64/arm64 with `CGO_ENABLED=0`, publishes `.tar.gz` files and
+`checksums.txt` with `gh release create --verify-tag --generate-notes`.
+Known debt, stated: this is a **rebuild**, not a promotion of the binary the
+`Test` job uploaded (source and flags are identical, and prdash has no cgo).
 
 ### `Mutation` — a job of `ci.yml`, non-draft PRs only
 
-Runs on non-draft PRs (not on push to `main`). The job always reports — no
+Runs on non-draft PRs (not on a bare branch push). The job always reports — no
 `needs:`, no `continue-on-error`, the only `if:` is the event gate — which is
 what makes it a required check.
 
@@ -141,32 +165,41 @@ what makes it a required check.
 - **Files that make the gate possible** (all committed): `.mutation-allowlist`
   (survivors accepted **by line**), `.mutation-timeouts` (`<file> <ceiling>` for
   mutants that expired and were never tested — gremlins omits TIMED OUT mutants
-  from `report.json`, so silence can never be a green), `scripts/coverage-floor`,
-  `scripts/watchdog.sh` + `scripts/watchdog_test.sh` (vendored frozen copy) and
+  from `report.json`, so silence can never be a green), `scripts/watchdog.sh` +
+  `scripts/watchdog_test.sh` (vendored frozen copy) and
   `scripts/mutate_test.sh` (the gate's red paths, ~1s, run as the `Shell suites`
   CI step).
 - Uploads the report and the run log as an artifact (14 days).
 
-`make check` (build + lint + test) is the local gate equivalent to `ci.yml`, and
-`make test` (build + vet + gofmt + `go test -race`) the fastest: **run it before
-opening the PR**. `make coverage-check` and `make mutate-diff` reproduce the two
-blocking gates locally.
+### Local parity
+
+`make pre-push` is the CI commit stage in the same order: build, `vet`,
+`gofmt`, lint, the suite **once** with `-race` and an atomic coverage profile,
+the acceptance smoke, then the diff coverage. `make check` is the shorter
+equivalent (build + lint + test + smoke). `.githooks/pre-push` calls that target
+and is **opt-in** per clone (`git config hooks.prepush true`); the versioned
+`.githooks/pre-commit` only checks gofmt and `go vet` in seconds. Hooks are
+installed with `make hooks`, never silently. `but commit` does not fire
+`pre-commit` and a `jj git push` fires nothing, so CI stays the final authority.
 
 ### `main` protection
 
 Ruleset **`protect-main`**, reproducible with
 `scripts/setup-repo-protection.sh` (idempotent, `--dry-run` shows without
 mutating): merge only via PR with `Lint`, `Test` and `Mutation` green, force-push
-and deletion of `main` blocked, `delete_branch_on_merge=true`. `Build` is not a
-check anymore — it moved to the advisory `CI fast`, and a required `Build`
-context would deadlock every PR. The admin bypass is deliberate: the working
-intention is always the PR path.
+and deletion of `main` blocked, `delete_branch_on_merge=true`. `Build` is a step
+of `Test`, never a separate check: a required context that does not exist would
+deadlock every PR. The admin bypass is deliberate: the working intention is
+always the PR path.
 
 ### Waiting for CI
 
-To follow a PR's checks, wait with `gh run watch <run-id> --exit-status` (or
-`gh pr checks <n> --watch`). Never `sleep` + `gh pr checks`: runs go stale after
-a force-push and the id has to be asked for again.
+Never `sleep` + `gh pr checks`. `make watch-ci` (or
+`scripts/watch-ci.sh <PR|branch>`) blocks until the verdict is known and exits
+**0** green, **1** red, **2** could not watch, printing `FAIL <check> <url>` for
+each failing check. It asks the forge, not a run id, so a force-push does not
+leave it watching a stale run — which is why it is the right thing to run as a
+background job.
 
 ## Architecture
 

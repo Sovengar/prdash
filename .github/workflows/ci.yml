@@ -1,22 +1,34 @@
 name: CI
 
-# No `paths` filters: this runs on every PR and on every push to `main`.
+# ONE pipeline for every commit, whatever the git hosting thinks a "PR" is.
+#
+# Every branch push runs the commit stage (Lint, Test with the acceptance smoke on
+# the built artifact). A PR adds Mutation on top: it is the only stage too slow to
+# run on a bare branch push, and a draft PR is not ready for it yet.
+#
+# There is no second "fast" workflow: a push to a branch with no PR must get the
+# same signal as a push to a branch with one. Required check contexts are Lint,
+# Test and Mutation (see scripts/setup-repo-protection.sh).
 on:
+  push:
+    # Every branch, main included. Tags are excluded here on purpose: release.yml
+    # owns them.
+    branches: ['**']
   pull_request:
     # ready_for_review: a draft flipped to ready reports Mutation too.
     types: [opened, synchronize, reopened, ready_for_review]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 # Least privilege by default; every job inherits this.
 permissions:
   contents: read
 
-# A new push cancels the previous run of the same ref; main is exempt.
+# One group per BRANCH, not per ref: a push and the PR event of the same branch
+# would otherwise run the same stages twice. Sharing the group makes the later run
+# cancel the earlier one. main is exempt from cancellation.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ (github.head_ref || github.ref) != 'refs/heads/main' }}
 
 jobs:
   Lint:
@@ -55,17 +67,25 @@ jobs:
           go-version-file: go.mod
           cache: true
           cache-dependency-path: go.sum
+      # Build FIRST, once. Everything downstream tests this file, so a green Test
+      # means the artifact works, not merely that the sources compile.
+      - name: Build artifact
+        run: make build
       # Same suite as `make test` (`go test -race`, no `-short`), plus an atomic
-      # coverage profile. `-count=1` disables the test cache: with the build cache
-      # restored, a cached `ok` can never let a failure through.
-      # The suite is self-contained: every git fixture is created under t.TempDir()
-      # via internal/testutil, and the adapters are faked, so no `gh`/`glab`/`herdr`/
-      # `git-sim` on PATH and no testdata checkout are needed — the
-      # missing-external-degradation paths are tested as code, not by relying on
-      # the runner's PATH.
-      - name: Test
+      # coverage profile for the gate below. `-count=1` disables the test cache:
+      # with the build cache restored, a cached `ok` can never let a failure through.
+      # The suite is self-contained (git fixtures under t.TempDir() via
+      # internal/testutil, fake adapters), so no `gh`/`glab`/`herdr`/`git-sim` on
+      # PATH is needed: the missing-external degradation paths are tested as code.
+      - name: Unit tests
         run: go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...
-      # 100% of the touched lines against the merge-base, total against scripts/coverage-floor.
+      # The acceptance stage: the real binary, in a throwaway XDG tree, asserting
+      # the CLI contract both ways (happy path and error exits). Seconds, not
+      # minutes -- a TUI has no environment to provision and no journey to walk.
+      - name: Acceptance smoke (built artifact)
+        run: scripts/smoke.sh bin/prdash
+      # 100% of the touched lines against the merge-base. There is no project-total
+      # floor: a total is not something a change can move usefully.
       - name: Coverage gate
         run: |
           set -euo pipefail
@@ -85,6 +105,15 @@ jobs:
           echo "diff against the merge-base $merge_base ($base)"
           scripts/diff-coverage.sh coverage.out "$merge_base" \
             | tee -a "$GITHUB_STEP_SUMMARY"
+      # The artifact the run tested, downloadable from the run page: a green Test
+      # means there is a binary someone could ship today.
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: prdash-linux-amd64-${{ github.sha }}
+          path: bin/prdash
+          if-no-files-found: error
+          retention-days: 14
 
 # -- Mutation ---------------------------------------------------------
 # Measured and decided by scripts/mutate.sh; this file carries paths, refs and budget.

@@ -9,6 +9,15 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **One CI/CD pipeline with an acceptance stage and a release by tag (ADR
+  0015).** `Test` builds the binary first, runs the suite, runs
+  `scripts/smoke.sh bin/prdash` on that binary (three inbox sections print, an
+  unreachable forge warns instead of aborting, and the four error paths exit
+  non-zero) and uploads it as the run's artifact. `release.yml` fires on a
+  `v*` tag, refuses a tag not reachable from `main` or an existing release, and
+  publishes `tar.gz` + `checksums.txt`. Locally: `make smoke`,
+  `make pre-push`, `make hooks`, `make watch-ci`.
+
 - **Lazy mergeability is resolved and a known conflict blocks the merge (ADR
   0014).** GitHub's `mergeable` and GitLab's `detailedMergeStatus` are computed on
   demand, so a selected item whose value is not known yet is re-read in the
@@ -19,6 +28,12 @@ versioning follows [Semantic Versioning](https://semver.org/).
   warns that the forge may still refuse.
 
 ### Changed
+
+- **The CI twin is gone and the coverage floor with it (ADR 0015).**
+  `.github/workflows/ci-fast.yml` is deleted: `ci.yml` now runs on every branch
+  push, on PRs and manually, so no branch gets a different check list. The
+  coverage gate keeps the 100% diff and only prints the project total, so
+  `scripts/coverage-floor` is removed.
 
 - **Simulation no longer needs the review mounted.** When no review worktree
   exists, `v` resolves the item's local clone, fetches the PR/MR head from its

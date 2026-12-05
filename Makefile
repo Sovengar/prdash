@@ -17,7 +17,7 @@ MUTATE_EXCLUDE ?= (\.worktrees/|internal/testutil/)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build install uninstall run print test fmt fmt-check vet lint check tidy clean config config-path mutate mutate-diff coverage coverage-check
+.PHONY: help build install uninstall run print test fmt fmt-check vet lint check tidy clean config config-path mutate mutate-diff coverage coverage-check smoke pre-push hooks watch-ci
 
 help: ## Shows the available tasks
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -62,10 +62,53 @@ vet: ## Analyses the code
 lint: vet fmt-check ## go vet + gofmt + golangci-lint (pinned version, always via go run)
 	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
 
-# Local gate equivalent to CI: build + lint + test. `install` (which copies to
-# ~/.local/bin) is left out on purpose; `make install` is a separate step.
-check: build lint test
+# Local gate equivalent to the CI commit stage: build + lint + test + acceptance
+# smoke on the built artifact. `install` (which copies to ~/.local/bin) is left
+# out on purpose; `make install` is a separate step.
+check: build lint test smoke
 	@echo "check OK"
+
+# Acceptance stage on the built artifact. Never compiles anything itself.
+smoke: build ## Runs the acceptance smoke on the built binary
+	@scripts/smoke.sh bin/$(BINARY)
+
+# The local mirror of the CI commit stage, meant to run BEFORE `git push`.
+#
+# Same stages, same order, same tools as .github/workflows/ci.yml: build the
+# artifact, vet, gofmt, lint, run the whole suite ONCE with the race detector and
+# an atomic coverage profile (so there is no second test run for coverage), smoke
+# the built binary, then gate the diff coverage. If this is green locally, the
+# push should be green; a red one is cheaper here than in CI and never reaches
+# `main`.
+#
+# Deliberately NOT included: mutation (25m in CI; run it manually with
+# `make mutate-diff` when the change touches logic worth attacking).
+pre-push:
+	@echo "==> build"
+	@go build -o bin/$(BINARY) $(PKG)
+	@go build ./...
+	@echo "==> vet + gofmt + lint"
+	@go vet ./...
+	@out="$(gofmt -l $(git ls-files '*.go'))"; if [ -n "$out" ]; then echo "gofmt pending in:"; echo "$out"; exit 1; fi
+	@go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
+	@echo "==> test (race + coverage profile)"
+	@go test -race -count=1 -covermode=atomic -coverprofile=$(COVER_PROFILE) ./...
+	@echo "==> acceptance smoke"
+	@scripts/smoke.sh bin/$(BINARY)
+	@echo "==> coverage gate"
+	@scripts/diff-coverage.sh "$(COVER_PROFILE)" "$(MUTATE_BASE)"
+	@echo "✓ pre-push green: commit stage + acceptance + coverage"
+
+# Enables the versioned hooks (.githooks/). `but commit` does not fire pre-commit
+# and `jj git push` fires nothing, so CI stays the final authority either way.
+hooks: ## Enables the versioned git hooks (core.hooksPath=.githooks)
+	@git config core.hooksPath .githooks
+	@echo "hooks: core.hooksPath=$(shell git config --get core.hooksPath)"
+
+# Blocks until the CI verdict of this branch's review is known: 0 green, 1 red,
+# 2 could not watch. Meant to run as a background job, never with a sleep loop.
+watch-ci: ## Waits for the remote CI verdict of the branch or PR (`make watch-ci ARGS=123`)
+	@scripts/watch-ci.sh $(ARGS)
 
 tidy: ## Syncs go.mod/go.sum
 	go mod tidy
@@ -82,7 +125,7 @@ coverage: ## Coverage profile of the whole suite
 	@go test -count=1 -covermode=atomic -coverprofile=$(COVER_PROFILE) ./... > /dev/null
 	@echo "profile: $(COVER_PROFILE)"
 
-coverage-check: coverage ## Gate: this change's DIFF at 100%, and the total against scripts/coverage-floor
+coverage-check: coverage ## Gate: this change's DIFF at 100% (the total is printed, never enforced)
 	@scripts/diff-coverage.sh "$(COVER_PROFILE)" "$(MUTATE_BASE)"
 
 clean: ## Removes the build artifacts
