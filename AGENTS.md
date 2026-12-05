@@ -15,7 +15,12 @@ but **not implemented** — see `docs/planning/archive/0001-mvp/f3-milestone.md`
 
 ## Stack
 
-- Go 1.26+ (`go 1.26.3` in `go.mod`), module `prdash`
+- Go 1.26+ (`go 1.26.3` in `go.mod`), module `prdash`. The toolchain is pinned by
+  **`.mise.toml`** (1.26.3) and not by the global `go = "latest"`: golangci-lint
+  v2.13.2 cannot read a newer toolchain's export data, so `make lint` on Go 1.27
+  dies with a typecheck error that reads like a code defect. `make go-guard`
+  (a dependency of `lint` and `pre-push`) fails first, names both versions and
+  prints the command to fix it. CI is unaffected: `setup-go` reads `go.mod`.
 - `charm.land/bubbletea/v2`, `charm.land/lipgloss/v2`, `charm.land/bubbles/v2`
   (import paths `charm.land`, NOT `github.com/charmbracelet`)
 - `github.com/charmbracelet/x/ansi` — it is used, for width/ANSI handling
@@ -32,7 +37,9 @@ make lint          # go vet + gofmt + golangci-lint v2.13.2 (pinned, via go run)
 make check         # build + lint + test + smoke: the local gate equivalent to ci.yml
 make smoke         # acceptance stage on the built binary (scripts/smoke.sh)
 make pre-push      # the whole commit stage in CI order: build, lint, suite, smoke, coverage
+make init          # fresh clone: hooks + toolchain check + tool check
 make hooks         # git config core.hooksPath .githooks (versioned, opt-in hooks)
+make go-guard      # fails early if Go on PATH is not the minor version go.mod pins
 make coverage-check # diff coverage at 100% (the total is printed, never enforced)
 make watch-ci      # blocks until the remote CI verdict; exits 0 green / 1 red / 2 could not watch
 make run           # opens the TUI with go run

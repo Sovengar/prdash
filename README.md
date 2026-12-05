@@ -667,6 +667,7 @@ make pre-push       # the whole CI commit stage, in CI order
 make test           # go build ./... && go vet ./... && gofmt check && go test -race -count=1 ./...
 make lint           # go vet + gofmt + golangci-lint v2.13.2 (pinned, via go run)
 make smoke          # acceptance stage on the built binary (scripts/smoke.sh)
+make init           # fresh clone: hooks + Go toolchain check + tools
 make hooks          # enables the versioned .githooks/ in this clone
 make watch-ci       # blocks until the remote CI verdict: 0 green, 1 red, 2 unknown
 make fmt            # formats the code
@@ -682,6 +683,12 @@ only). `.github/workflows/release.yml` publishes a `v*` tag: cross-compiled
 archives plus `checksums.txt`, refusing a tag that is not on `main` and a version
 that already exists. The decisions are in
 [ADR 0015](docs/adr/0015-one-ci-pipeline.md).
+
+The Go toolchain is pinned by `.mise.toml` (1.26.3, the version `go.mod` asks
+for). With a global `go = "latest"`, `make lint` fails on Go 1.27+ because
+golangci-lint cannot read the newer export data; `make go-guard` (`lint` and
+`pre-push` run it first) stops with the version pair and the fix instead of that
+typecheck error.
 
 Design: `docs/planning/archive/0001-mvp/` (plan, expected behaviour, context,
 closing summary); permanent decisions in `docs/adr/`; the Herdr integration

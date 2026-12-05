@@ -17,7 +17,7 @@ MUTATE_EXCLUDE ?= (\.worktrees/|internal/testutil/)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build install uninstall run print test fmt fmt-check vet lint check tidy clean config config-path mutate mutate-diff coverage coverage-check smoke pre-push hooks watch-ci
+.PHONY: help build install uninstall run print test fmt fmt-check vet go-guard lint check tidy clean config config-path mutate mutate-diff coverage coverage-check smoke pre-push hooks init watch-ci
 
 help: ## Shows the available tasks
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -59,7 +59,23 @@ fmt-check: ## Checks gofmt formatting without writing (fails if anything is pend
 vet: ## Analyses the code
 	go vet ./...
 
-lint: vet fmt-check ## go vet + gofmt + golangci-lint (pinned version, always via go run)
+# Fails early when the minor version of the Go on PATH is not the one go.mod pins.
+# The trap it closes: golangci-lint v2.13.2 cannot read a newer toolchain's export
+# data, and the message it prints ("could not import time ... export data version 5")
+# reads like a code defect. The wanted version is derived from go.mod, never from a
+# second constant, and .mise.toml is what makes the local toolchain follow it.
+go-guard: ## Fails early when the Go on PATH is not the minor version go.mod pins
+	@pinned="$$(grep -m1 '^go ' go.mod | cut -d' ' -f2)"; \
+	want="$$(printf '%s' "$$pinned" | cut -d. -f1,2)"; \
+	have="$$(go env GOVERSION 2>/dev/null | sed 's/^go//' | cut -d. -f1,2)"; \
+	if [ "$$have" != "$$want" ]; then \
+		echo "go-guard: Go $$have on PATH, go.mod pins go $$pinned (see .mise.toml)"; \
+		echo "          golangci-lint cannot read a newer toolchain: 'mise install' here,"; \
+		echo "          or run 'mise exec go@$$pinned -- make ...'"; \
+		exit 1; \
+	fi
+
+lint: go-guard vet fmt-check ## go vet + gofmt + golangci-lint (pinned version, always via go run)
 	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
 
 # Local gate equivalent to the CI commit stage: build + lint + test + acceptance
@@ -83,7 +99,7 @@ smoke: build ## Runs the acceptance smoke on the built binary
 #
 # Deliberately NOT included: mutation (25m in CI; run it manually with
 # `make mutate-diff` when the change touches logic worth attacking).
-pre-push:
+pre-push: go-guard
 	@echo "==> build"
 	@go build -o bin/$(BINARY) $(PKG)
 	@go build ./...
@@ -98,6 +114,10 @@ pre-push:
 	@echo "==> coverage gate"
 	@scripts/diff-coverage.sh "$(COVER_PROFILE)" "$(MUTATE_BASE)"
 	@echo "✓ pre-push green: commit stage + acceptance + coverage"
+
+# One idempotent entry point for a fresh clone: hook wiring plus a toolchain check.
+init: ## Sets up a fresh clone (hooks + toolchain + tools)
+	@scripts/init.sh
 
 # Enables the versioned hooks (.githooks/). `but commit` does not fire pre-commit
 # and `jj git push` fires nothing, so CI stays the final authority either way.

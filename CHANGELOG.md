@@ -9,6 +9,14 @@ versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **The Go toolchain is pinned per project (`.mise.toml`), so `make lint` works
+  again.** A global `go = "latest"` moved the toolchain to Go 1.27, whose export
+  data golangci-lint v2.13.2 cannot decode: `make lint` failed with a typecheck
+  error that looked like a code defect. The repo now pins `go = "1.26.3"` (the
+  version `go.mod` asks for), and `make go-guard` — a dependency of `lint` and
+  `pre-push` — fails first naming both versions and the fix. New `make init` /
+  `scripts/init.sh` wire the hooks and check the toolchain in one idempotent step.
+
 - **One CI/CD pipeline with an acceptance stage and a release by tag (ADR
   0015).** `Test` builds the binary first, runs the suite, runs
   `scripts/smoke.sh bin/prdash` on that binary (three inbox sections print, an
