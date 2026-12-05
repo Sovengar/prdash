@@ -19,13 +19,21 @@ MUTATE_EXCLUDE ?= (\.worktrees/|internal/testutil/)
 
 .PHONY: help build install uninstall run print test fmt fmt-check vet go-guard lint check tidy clean config config-path mutate mutate-diff coverage coverage-check smoke pre-push hooks init watch-ci
 
+# Toolchain: every Go invocation below runs through the project one, resolved by
+# "mise which go", which honours this directory's .mise.toml even when mise's shims
+# are not first in PATH (this machine puts the static installs/ dirs in front of
+# them). GOROOT is cleared because a stale one can disagree with the binary.
+# Override with: make GO=/path/to/go
+GO_BIN ?= $(shell mise which go 2>/dev/null || command -v go)
+GO     ?= env -u GOROOT $(GO_BIN)
+
 help: ## Shows the available tasks
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
 		| awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
 
 build: ## Builds the binary in ./bin/prdash
 	@mkdir -p bin
-	go build -o bin/$(BINARY) $(PKG)
+	@$(GO) build -o bin/$(BINARY) $(PKG)
 
 install: build ## Installs the binary in $(BINDIR)/prdash
 	@mkdir -p "$(BINDIR)"
@@ -36,18 +44,18 @@ uninstall: ## Removes the installed binary
 	rm -f "$(BINDIR)/$(BINARY)"
 
 run: ## Opens the TUI
-	go run $(PKG)
+	$(GO) run $(PKG)
 
 print: ## Runs --print mode (no TUI, to check the pipeline)
-	go run $(PKG) --print
+	$(GO) run $(PKG) --print
 
 test: ## Full runner: build + vet + gofmt + test with -race
-	go build ./...
-	go vet ./...
+	@$(GO) build ./...
+	@$(GO) vet ./...
 	@fmt_out=$$(gofmt -l $$(git ls-files '*.go')); if [ -n "$$fmt_out" ]; then \
 		echo "gofmt pending in:"; echo "$$fmt_out"; exit 1; \
 	fi
-	go test -race -count=1 ./...
+	$(GO) test -race -count=1 ./...
 
 fmt: ## Formats the code
 	gofmt -w .
@@ -57,7 +65,7 @@ fmt-check: ## Checks gofmt formatting without writing (fails if anything is pend
 	if [ -n "$$out" ]; then echo "gofmt pending in:"; echo "$$out"; exit 1; fi
 
 vet: ## Analyses the code
-	go vet ./...
+	@$(GO) vet ./...
 
 # Fails early when the minor version of the Go on PATH is not the one go.mod pins.
 # The trap it closes: golangci-lint v2.13.2 cannot read a newer toolchain's export
@@ -67,16 +75,16 @@ vet: ## Analyses the code
 go-guard: ## Fails early when the Go on PATH is not the minor version go.mod pins
 	@pinned="$$(grep -m1 '^go ' go.mod | cut -d' ' -f2)"; \
 	want="$$(printf '%s' "$$pinned" | cut -d. -f1,2)"; \
-	have="$$(go env GOVERSION 2>/dev/null | sed 's/^go//' | cut -d. -f1,2)"; \
+	have="$$($(GO) env GOVERSION 2>/dev/null | sed 's/^go//' | cut -d. -f1,2)"; \
 	if [ "$$have" != "$$want" ]; then \
-		echo "go-guard: Go $$have on PATH, go.mod pins go $$pinned (see .mise.toml)"; \
-		echo "          golangci-lint cannot read a newer toolchain: 'mise install' here,"; \
+		echo "go-guard: Go $$have resolved by mise, go.mod pins go $$pinned (see .mise.toml)"; \
+		echo "          golangci-lint cannot read a newer toolchain: check .mise.toml"; \
 		echo "          or run 'mise exec go@$$pinned -- make ...'"; \
 		exit 1; \
 	fi
 
 lint: go-guard vet fmt-check ## go vet + gofmt + golangci-lint (pinned version, always via go run)
-	go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
+	@$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
 
 # Local gate equivalent to the CI commit stage: build + lint + test + acceptance
 # smoke on the built artifact. `install` (which copies to ~/.local/bin) is left
@@ -101,14 +109,14 @@ smoke: build ## Runs the acceptance smoke on the built binary
 # `make mutate-diff` when the change touches logic worth attacking).
 pre-push: go-guard
 	@echo "==> build"
-	@go build -o bin/$(BINARY) $(PKG)
-	@go build ./...
+	@$(GO) build -o bin/$(BINARY) $(PKG)
+	@$(GO) build ./...
 	@echo "==> vet + gofmt + lint"
-	@go vet ./...
+	@$(GO) vet ./...
 	@out="$(gofmt -l $(git ls-files '*.go'))"; if [ -n "$out" ]; then echo "gofmt pending in:"; echo "$out"; exit 1; fi
-	@go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
+	@$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
 	@echo "==> test (race + coverage profile)"
-	@go test -race -count=1 -covermode=atomic -coverprofile=$(COVER_PROFILE) ./...
+	@$(GO) test -race -count=1 -covermode=atomic -coverprofile=$(COVER_PROFILE) ./...
 	@echo "==> acceptance smoke"
 	@scripts/smoke.sh bin/$(BINARY)
 	@echo "==> coverage gate"
@@ -131,7 +139,7 @@ watch-ci: ## Waits for the remote CI verdict of the branch or PR (`make watch-ci
 	@scripts/watch-ci.sh $(ARGS)
 
 tidy: ## Syncs go.mod/go.sum
-	go mod tidy
+	$(GO) mod tidy
 
 mutate:
 	@scripts/mutate.sh --run
@@ -142,7 +150,7 @@ mutate-diff:
 COVER_PROFILE ?= coverage.out
 
 coverage: ## Coverage profile of the whole suite
-	@go test -count=1 -covermode=atomic -coverprofile=$(COVER_PROFILE) ./... > /dev/null
+	@$(GO) test -count=1 -covermode=atomic -coverprofile=$(COVER_PROFILE) ./... > /dev/null
 	@echo "profile: $(COVER_PROFILE)"
 
 coverage-check: coverage ## Gate: this change's DIFF at 100% (the total is printed, never enforced)
