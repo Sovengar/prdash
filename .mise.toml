@@ -1,15 +1,8 @@
-# Pinned toolchain for this repository.
+# Local Go toolchain, pinned to the latest release and the version go.mod asks
+# for (CI reads the same directive with `go-version-file: go.mod`).
 #
-# The global mise config says `go = "latest"`, which is fine for anything that
-# only compiles. It is not fine for `make lint`: golangci-lint v2.13.2 ships a
-# parser that cannot read a newer toolchain's export data, so on Go 1.27+ the
-# linter died with
-#
-#   could not import time (... cannot decode "internal/goarch",
-#   export data version 5 is greater than maximum supported version 4)
-#
-# which reads like a code problem and is a toolchain mismatch. `go.mod` already
-# pins `go 1.26.3`; this file makes the local toolchain follow it. CI is
-# unaffected: actions/setup-go reads the same `go.mod` directive.
+# Why pin at all, with the global `go = "latest"`: the pin makes the module's
+# toolchain explicit and reproducible per repo. The Makefiles resolve it with
+# `mise which go`, so it holds even when mise's shims are not first in PATH.
 [tools]
-go = "1.26.3"
+go = "1.27.4"

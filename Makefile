@@ -7,7 +7,7 @@ BINDIR  ?= $(HOME)/.local/bin
 CONFDIR ?= $(HOME)/.config/prdash
 # Same version dbx/gitdash/tsk/vroom use; it runs via `go run`, with no global
 # binary. With no .golangci.yml, golangci-lint applies its default set.
-GOLANGCI_LINT_VERSION := v2.13.2
+GOLANGCI_LINT_VERSION := v2.15.0
 # Pinned like the linter: an unpinned scanner would change its verdict under us.
 GOVULNCHECK_VERSION := v1.10.0
 MUTATE_BASE ?= main
