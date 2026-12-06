@@ -314,7 +314,7 @@ func restEndpoint(resource string) string {
 	return strings.TrimLeft(resource, "/")
 }
 
-const mrFields = `iid title webUrl state draft sourceBranch targetBranch approved updatedAt diffHeadSha squash detailedMergeStatus diffStats { additions deletions } author { username } project { fullPath name group { fullPath } }`
+const mrFields = `iid title webUrl state draft sourceBranch targetBranch approved updatedAt diffHeadSha squash detailedMergeStatus diffStats { additions deletions } commits(last: 50) { nodes { title } } author { username } project { fullPath name group { fullPath } }`
 
 const glConn = `pageInfo { hasNextPage endCursor } nodes { %s }`
 

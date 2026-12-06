@@ -20,3 +20,6 @@ coverage.out
 .mutation-run.log
 .mutation-scope.txt
 .mutation-budget.txt
+
+# Local review-tool state (session handles, lock, version)
+.review/

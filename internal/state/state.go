@@ -135,6 +135,19 @@ func MergeBlock(it model.Item) Block {
 	return Block{}
 }
 
+// FixupBlock refuses a merge that would carry `fixup!` commits into the target.
+// A squash merge folds them, so it passes; rebase and merge-commit keep them as
+// commits, and the author has to autosquash first.
+func FixupBlock(it model.Item, squash bool) Block {
+	if squash || it.Fixups <= 0 {
+		return Block{}
+	}
+	return Block{
+		Reason: fmt.Sprintf("%d fixup commit(s) in the head: squash, or autosquash with gg rebase -i --autosquash", it.Fixups),
+		Hard:   true,
+	}
+}
+
 const UnmergeableReason = "the forge will not merge it as it is: rebase the branch onto the target and push"
 
 // Said instead of silence when the forge has not computed mergeability: silence

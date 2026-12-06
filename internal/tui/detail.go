@@ -45,6 +45,9 @@ func (m *Model) detailLines(it model.Item, ok bool, rows int) []string {
 		{"Review", orDash(reviewLabel(it))},
 		{"Role", roleText(it, viewer)},
 	}
+	if it.Fixups > 0 {
+		status = append(status, detailField{"Fixups", fmt.Sprintf("%d (squash folds)", it.Fixups)})
+	}
 	inner := m.contentWidth()
 	grid := detailGrid(withField(identity, status), inner)
 	noDiff := detailGrid(withField(identity, withoutField(status, "Diff")), inner)

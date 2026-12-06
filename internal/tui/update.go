@@ -360,6 +360,11 @@ func (m Model) handleMergeArmed(msg tea.KeyPressMsg, key string) (tea.Model, tea
 		m.setNotice("the repository does not allow "+mode.Label()+" merges", levelWarn)
 		return m, nil
 	}
+	if block := state.FixupBlock(it, mode == forge.Squash); block.Hard {
+		m.disarmMerge()
+		m.setNotice("merge blocked: "+block.Reason, levelWarn)
+		return m, nil
+	}
 	m.disarmMerge()
 	return m, m.startAction(forge.ActionMerge, forge.MergeRequest{Mode: mode, DeleteBranch: m.deleteBranch})
 }

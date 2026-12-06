@@ -88,8 +88,15 @@ type ghPRNode struct {
 	Author            struct {
 		Login string `json:"login"`
 	} `json:"author"`
-	Repository ghPRNodeRepository `json:"repository"`
-	Commits    struct {
+	Repository   ghPRNodeRepository `json:"repository"`
+	FixupCommits struct {
+		Nodes []struct {
+			Commit struct {
+				MessageHeadline string `json:"messageHeadline"`
+			} `json:"commit"`
+		} `json:"nodes"`
+	} `json:"fixupCommits"`
+	Commits struct {
 		Nodes []struct {
 			Commit struct {
 				StatusCheckRollup *struct {
@@ -180,6 +187,7 @@ func itemFromGHNode(n ghPRNode) model.Item {
 	it.IsFork = n.IsCrossRepository
 	it.ReviewDecision = n.ReviewDecision
 	it.Checks = checksFromRollup(n)
+	it.Fixups, it.FixupsKnown = countFixups(ghHeadlines(n)), true
 	it.Diff = diffFromGHNode(n)
 	it.HeadSHA = n.HeadRefOid
 	it.Merge = mergeRulesFromGHRepo(n.Repository)
@@ -187,6 +195,32 @@ func itemFromGHNode(n ghPRNode) model.Item {
 	it.Mergeable = mergeableFromGH(n.Mergeable)
 	it.UpdatedAt = parseTime(n.UpdatedAt)
 	return it
+}
+
+// ghHeadlines lists the commit subjects the search query carried.
+func ghHeadlines(n ghPRNode) []string {
+	out := make([]string, 0, len(n.FixupCommits.Nodes))
+	for _, c := range n.FixupCommits.Nodes {
+		out = append(out, c.Commit.MessageHeadline)
+	}
+	return out
+}
+
+// fixupPrefixes are the subjects git autosquash folds into another commit.
+var fixupPrefixes = []string{"fixup! ", "squash! ", "amend! "}
+
+// countFixups counts the commit subjects that ask to be folded at merge time.
+func countFixups(subjects []string) int {
+	n := 0
+	for _, s := range subjects {
+		for _, p := range fixupPrefixes {
+			if strings.HasPrefix(s, p) {
+				n++
+				break
+			}
+		}
+	}
+	return n
 }
 
 func mergeRulesFromGHRepo(r ghPRNodeRepository) model.MergeRules {
@@ -410,6 +444,11 @@ type glMR struct {
 		Additions flexInt `json:"additions"`
 		Deletions flexInt `json:"deletions"`
 	} `json:"diffStats"`
+	Commits *struct {
+		Nodes []struct {
+			Title string `json:"title"`
+		} `json:"nodes"`
+	} `json:"commits"`
 	Author struct {
 		Username string `json:"username"`
 	} `json:"author"`
@@ -520,12 +559,27 @@ func itemFromGLMR(mr glMR, section model.Section, kind model.ReviewKind) model.I
 	it.Mergeable = mergeableFromGL(mr.DetailedMergeStatus)
 	it.ReviewDecision = glReviewDecision(mr)
 	it.Diff = diffFromGLMR(mr)
+	if mr.Commits != nil {
+		it.Fixups = countFixups(glTitles(mr.Commits.Nodes))
+		it.FixupsKnown = true
+	}
 	if mr.DiffHeadSha != nil {
 		it.HeadSHA = *mr.DiffHeadSha
 	}
 	it.Merge = model.MergeRules{}
 	it.UpdatedAt = parseTime(mr.UpdatedAt)
 	return it
+}
+
+// glTitles lists the commit subjects GitLab carried for the MR.
+func glTitles(nodes []struct {
+	Title string `json:"title"`
+}) []string {
+	out := make([]string, 0, len(nodes))
+	for _, c := range nodes {
+		out = append(out, c.Title)
+	}
+	return out
 }
 
 // Only the two definitive statuses are a claim; the rest (CHECKING, UNCHECKED,

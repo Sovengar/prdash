@@ -126,6 +126,12 @@ type Item struct {
 	Mergeable      Mergeability
 	UpdatedAt      time.Time
 
+	// Fixups counts fixup!/squash!/amend! commits in the head. FixupsKnown is
+	// false when the forge answer did not carry the commit list, because zero
+	// fixups and "not read" must not look the same at merge time.
+	Fixups      int
+	FixupsKnown bool
+
 	// AutoDeleteBranch reports a repository policy that deletes the head branch
 	// on merge whatever the client asks. The delete toggle cannot keep a "no"
 	// here, so the confirmation has to say so instead of promising it.
