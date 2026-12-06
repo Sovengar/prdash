@@ -32,11 +32,13 @@ but **not implemented** — see `docs/planning/archive/0001-mvp/f3-milestone.md`
 ```bash
 make build         # builds ./bin/prdash
 make install       # installs into ~/.local/bin/prdash
-make test          # full gate: go build + go vet + gofmt + go test -race
-make lint          # go vet + gofmt + golangci-lint v2.13.2 (pinned, via go run)
-make check         # build + lint + test + smoke: the local gate equivalent to ci.yml
+make test          # full gate: go build + go vet + gofmt + go test -race (+ coverage profile)
+make fmt-check     # gofmt over tracked AND untracked Go files, writes nothing (seconds)
+make lint          # go vet + golangci-lint v2.13.2 (pinned, via go run); NOT gofmt
+make vuln          # govulncheck v1.1.4 (pinned, via go run); needs the network
+make check         # the whole gate in CI order: fmt-check, build/vet, lint, vuln, test, smoke, coverage
 make smoke         # acceptance stage on the built binary (scripts/smoke.sh)
-make pre-push      # the whole commit stage in CI order: build, lint, suite, smoke, coverage
+make pre-push      # the same list in the same order: check and pre-push share ONE definition
 make init          # fresh clone: hooks + toolchain check + tool check
 make hooks         # git config core.hooksPath .githooks (versioned, opt-in hooks)
 make go-guard      # fails early if Go on PATH is not the minor version go.mod pins
@@ -84,6 +86,9 @@ working on prdash; a feature absent from it does not exist for them.
 Two workflows, same skeleton as dbx/gitdash/tsk/vroom: no `paths`, minimal
 permissions, `concurrency` with cancellation off `main`, `ubuntu-24.04` and
 actions pinned by SHA. Three required checks: `Lint`, `Test` and `Mutation`.
+`Vuln` is a fourth job and deliberately **not** required: it reaches the
+vulnerability database over the network, and a gate that depends on the internet
+is not a gate. `scripts/setup-repo-protection.sh` keeps the list at three.
 
 ### `CI` (`.github/workflows/ci.yml`) — every push, every branch, and every PR
 
@@ -97,14 +102,26 @@ The `concurrency` group is keyed on the **branch** (`head_ref || ref`), not on
 the ref, so the push run and the PR run of the same branch cancel each other;
 `main` is exempt.
 
-- **Lint**: `make lint` = `vet` + `fmt-check` (gofmt) + golangci-lint
-  **v2.13.2** pinned in the Makefile, run with `go run` (no global binary).
-  There is a `.golangci.yml`, so the repo's set applies. The `Makefile` is part
-  of the module cache key so that bumping the version does not reuse old modules.
+- **Lint**, two steps in this order: **Format check** (`make fmt-check`: gofmt
+  over tracked AND untracked Go files, minus what `.gitignore` excludes) and then
+  **Lint** (`make lint` = `go-guard` + `vet` + golangci-lint **v2.13.2** pinned in
+  the Makefile, run with `go run`, no global binary). Formatting is its own step
+  and **not** a prerequisite of `lint`, so a linter, toolchain or network break
+  cannot hide a formatting break. There is a `.golangci.yml`, so the repo's set
+  applies. The `Makefile` is part of the module cache key so that bumping the
+  version does not reuse old modules.
+- **Vuln**, its own job (10m): `make vuln` = `govulncheck` **v1.1.4**, pinned in
+  the Makefile and run with `go run`. Separate from `Lint` because it needs the
+  network: a database outage must not red a required check.
 - **Test**, in this order and on one runner: `make build` (**build first**) →
   `go test -race -count=1 -covermode=atomic -coverprofile=coverage.out ./...` →
   `scripts/smoke.sh bin/prdash` (acceptance on the artifact that was just built)
-  → coverage gate → upload of `bin/prdash` as the run's artifact.
+  → coverage gate → the **release set** (`CGO_ENABLED=0`, `-trimpath`,
+  linux/amd64) → two uploads: `prdash-release-<sha>` (the bytes `release.yml`
+  publishes, 90 days) and `bin/prdash` (the binary this run tested, 14 days).
+  Only the runner's own platform is built: a cross-compiled binary that nothing
+  executes is not a tested artifact, so the arm64/darwin targets the release used
+  to produce are dropped.
   The suite is self-contained (git fixtures in `t.TempDir()` via
   `internal/testutil`, fake adapters), so it does not need
   `gh`/`glab`/`herdr`/`git-sim` in the PATH. `-count=1` disables the test
@@ -123,12 +140,14 @@ the ref, so the push run and the PR run of the same branch cancel each other;
 ### `Release` (`.github/workflows/release.yml`) — a tag is the only trigger
 
 `on: push: tags: ['v*']` (plus `workflow_dispatch` with an existing tag). It
-refuses a tag that is not reachable from the default branch and a release that
-already exists (published versions are immutable), cross-compiles
-linux/darwin × amd64/arm64 with `CGO_ENABLED=0`, publishes `.tar.gz` files and
-`checksums.txt` with `gh release create --verify-tag --generate-notes`.
-Known debt, stated: this is a **rebuild**, not a promotion of the binary the
-`Test` job uploaded (source and flags are identical, and prdash has no cgo).
+builds **nothing**. It refuses a tag that is not reachable from the default
+branch and a tagged commit with no successful `CI` run, then downloads that
+run's `prdash-release-<sha>` artifact with `gh run download` and publishes those
+exact bytes as a `.tar.gz` plus `checksums.txt` with
+`gh release create --verify-tag --generate-notes`. A release that already exists
+is refused too: published versions are immutable. One platform (linux/amd64),
+because that is the one CI executes; the arm64/darwin targets stay dropped until
+a job actually runs them.
 
 ### `Mutation` — a job of `ci.yml`, non-draft PRs only
 
@@ -180,12 +199,14 @@ what makes it a required check.
 
 ### Local parity
 
-`make pre-push` is the CI commit stage in the same order: build, `vet`,
-`gofmt`, lint, the suite **once** with `-race` and an atomic coverage profile,
-the acceptance smoke, then the diff coverage. `make check` is the shorter
-equivalent (build + lint + test + smoke). `.githooks/pre-push` calls that target
-and is **opt-in** per clone (`git config hooks.prepush true`); the versioned
-`.githooks/pre-commit` only checks gofmt and `go vet` in seconds. Hooks are
+`make check` and `make pre-push` run the **same list in the same order**, from
+one definition in the Makefile (`GATE`): `fmt-check` (formatting first: seconds,
+no network), `build` + `vet`, `lint`, `vuln`, the suite **once** with `-race`
+and an atomic coverage profile, the acceptance smoke, then the diff coverage. A
+step present in one and missing from the other is exactly how a local green stops
+predicting a green CI, so there is only one list to edit. `.githooks/pre-push`
+calls that target and is **opt-in** per clone (`git config hooks.prepush true`);
+the versioned `.githooks/pre-commit` only checks gofmt and `go vet` in seconds. Hooks are
 installed with `make hooks`, never silently. `but commit` does not fire
 `pre-commit` and a `jj git push` fires nothing, so CI stays the final authority.
 

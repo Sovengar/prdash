@@ -659,13 +659,18 @@ there are no link handlers; for the second one, jump to the prdash pane and pres
 ## Development
 
 `make check` is the local equivalent of the `Lint`/`Test` gates (`Mutation` is
-`make mutate-diff`, the coverage gate is `make coverage-check`):
+`make mutate-diff`, the coverage gate is `make coverage-check`). `check` and
+`pre-push` run the **same list in the same order**, from one definition in the
+Makefile: `fmt-check` → build/vet → `lint` → `vuln` → `test` → `smoke` →
+coverage gate.
 
 ```sh
-make check          # build + lint + test + acceptance smoke (never installs)
-make pre-push       # the whole CI commit stage, in CI order
+make check          # the whole gate in CI order (never installs)
+make pre-push       # the same list in the same order: one shared definition
+make fmt-check      # gofmt over tracked + untracked Go files; writes nothing
+make vuln           # govulncheck v1.1.4 (pinned, via go run); needs the network
 make test           # go build ./... && go vet ./... && gofmt check && go test -race -count=1 ./...
-make lint           # go vet + gofmt + golangci-lint v2.13.2 (pinned, via go run)
+make lint           # go vet + golangci-lint v2.13.2 (pinned, via go run); not gofmt
 make smoke          # acceptance stage on the built binary (scripts/smoke.sh)
 make init           # fresh clone: hooks + Go toolchain check + tools
 make hooks          # enables the versioned .githooks/ in this clone
@@ -675,20 +680,25 @@ make print          # checks the pipeline without the TUI
 ```
 
 CI is **one** workflow, `.github/workflows/ci.yml`, on every branch push, every PR
-and by hand: **Lint**, **Test** (builds the binary first, then the suite, then
+and by hand: **Lint** (`make fmt-check` as its own step, then `make lint`),
+**Vuln** (`make vuln` in its own job, deliberately **not** a required check: it
+needs the network), **Test** (builds the binary first, then the suite, then
 `scripts/smoke.sh bin/prdash` on that binary, then a coverage gate that enforces
-100% of the diff and only *prints* the total) and **Mutation** (blocking gate over
-the diff's surviving mutants, measured and decided by `scripts/mutate.sh`; PRs
-only). `.github/workflows/release.yml` publishes a `v*` tag: cross-compiled
-archives plus `checksums.txt`, refusing a tag that is not on `main` and a version
-that already exists. The decisions are in
+100% of the diff and only *prints* the total, then the release set as an
+artifact) and **Mutation** (blocking gate over the diff's surviving mutants,
+measured and decided by `scripts/mutate.sh`; PRs only).
+`.github/workflows/release.yml` publishes a `v*` tag by **promoting, not
+rebuilding**: it downloads the tested artifact of the successful CI run of the
+tagged commit and publishes those bytes as a `linux/amd64` archive plus
+`checksums.txt`, refusing a tag that is not on `main`, a commit with no green CI
+run, and a version that already exists. The decisions are in
 [ADR 0015](docs/adr/0015-one-ci-pipeline.md).
 
 The Go toolchain is pinned by `.mise.toml` (1.26.3, the version `go.mod` asks
 for). With a global `go = "latest"`, `make lint` fails on Go 1.27+ because
-golangci-lint cannot read the newer export data; `make go-guard` (`lint` and
-`pre-push` run it first) stops with the version pair and the fix instead of that
-typecheck error.
+golangci-lint cannot read the newer export data; `make go-guard` (`make lint` runs
+it first, and `check`/`pre-push` reach it through `lint`) stops with the version
+pair and the fix instead of that typecheck error.
 
 Design: `docs/planning/archive/0001-mvp/` (plan, expected behaviour, context,
 closing summary); permanent decisions in `docs/adr/`; the Herdr integration

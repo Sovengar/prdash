@@ -1,13 +1,19 @@
 name: Release
 
-# The CD half of the pipeline: a tag is the only way to publish an artifact, and
-# the artifact is built HERE, from the tagged commit, with no untagged source.
+# The CD half of the pipeline: a tag is the only way to publish an artifact.
 #
-# Known gap, stated instead of hidden: this is a rebuild, not a promotion of the
-# binary the CI run tested (its run page carries it as an artifact). Closing it
-# needs the tested linux/amd64 binary uploaded by ci.yml and downloaded here; the
-# source and the flags are identical, which makes the rebuild reproducible enough
-# for a pure-Go TUI with no cgo.
+# Nothing is compiled here. ci.yml's `Test` job builds the release set on the commit
+# the gate passed and uploads it as `prdash-release-<sha>`; this workflow refuses
+# unless there is a SUCCESSFUL CI run for the tagged commit, downloads that artifact
+# (`gh run download`) and publishes those exact bytes. The old rebuild published
+# bytes nobody had run, and a rebuild is only reproducible until a flag or a
+# dependency changes.
+#
+# Dropped on purpose: the linux/arm64, darwin/amd64 and darwin/arm64 targets this
+# workflow used to cross-compile. CI builds and tests the runner's own platform only,
+# so those binaries could never be the tested artifact; a release that ships an
+# untested binary under "the CI passed" is worse than a release that ships one
+# platform. Bring them back only with a job that runs them.
 on:
   push:
     tags: ['v*']
@@ -17,7 +23,7 @@ on:
         description: Existing tag to release (must already be pushed)
         required: true
 
-# Least privilege by default; the Release job needs to write the release only.
+# Least privilege by default; the Release job needs the release and the artifact read.
 permissions:
   contents: read
 
@@ -31,7 +37,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
+      # Publish the release.
       contents: write
+      # `gh run download`: read the artifact of the CI run of this commit.
+      actions: read
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
@@ -40,12 +49,6 @@ jobs:
         with:
           # Full history: the tag must be proven reachable from the default branch.
           fetch-depth: 0
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache: true
-          cache-dependency-path: go.sum
 
       # A tag on an unmerged commit would publish code that never passed the gate.
       - name: Tag is on the default branch
@@ -57,23 +60,55 @@ jobs:
             exit 1
           fi
 
-      # Cross-compiled and static: prdash has no cgo, so CGO stays off and one
-      # runner produces every target.
-      - name: Build release artifacts
+      # The second refusal: no green CI run of this commit, no release. The bytes are
+      # the ones that run tested, so a commit whose tests never passed cannot be
+      # published -- not even by hand from the workflow_dispatch input.
+      - name: Resolve the successful CI run of the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-list -n1 "refs/tags/$TAG")"
+          echo "tag $TAG -> $sha"
+          run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+            --commit "$sha" --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')"
+          if [ -z "$run_id" ]; then
+            echo "::error::no successful CI run for $TAG ($sha); refusing to publish bytes that were never tested"
+            exit 1
+          fi
+          echo "CI run: $run_id"
+          {
+            echo "SHA=$sha"
+            echo "CI_RUN_ID=$run_id"
+          } >> "$GITHUB_ENV"
+
+      # The promotion itself: the binary the Test job built and smokes, not a rebuild.
+      - name: Download the tested artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
-            os="${target%%/*}"
-            arch="${target##*/}"
-            out="dist/prdash_${TAG}_${os}_${arch}"
-            echo "building $out"
-            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
-              go build -trimpath -ldflags '-s -w' -o "$out" ./cmd/prdash
-            tar -czf "$out.tar.gz" -C dist "$(basename "$out")"
-          done
-          cd dist && sha256sum ./*.tar.gz > checksums.txt
-          cat checksums.txt
+          gh run download "$CI_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "prdash-release-$SHA" --dir dist
+          ls -l dist
+          if [ ! -f dist/prdash_linux_amd64 ]; then
+            echo "::error::prdash_linux_amd64 is missing from the artifact of run $CI_RUN_ID"
+            exit 1
+          fi
+          chmod +x dist/prdash_linux_amd64
+
+      - name: Package and checksum
+        run: |
+          set -euo pipefail
+          out="dist/prdash_${TAG}_linux_amd64"
+          mv dist/prdash_linux_amd64 "$out"
+          tar -czf "$out.tar.gz" -C dist "$(basename "$out")"
+          # The archive is the published form; the loose binary stays out of the release.
+          rm -f "$out"
+          ( cd dist && sha256sum ./*.tar.gz > checksums.txt )
+          cat dist/checksums.txt
 
       # Refuses to overwrite: a published version is immutable.
       - name: Publish release

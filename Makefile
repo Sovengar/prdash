@@ -8,6 +8,8 @@ CONFDIR ?= $(HOME)/.config/prdash
 # Same version dbx/gitdash/tsk/vroom use; it runs via `go run`, with no global
 # binary. With no .golangci.yml, golangci-lint applies its default set.
 GOLANGCI_LINT_VERSION := v2.13.2
+# Pinned like the linter: an unpinned scanner would change its verdict under us.
+GOVULNCHECK_VERSION := v1.10.0
 MUTATE_BASE ?= main
 
 # Mutation gate scope, read by scripts/mutate.sh (a second hardcoded copy is one more
@@ -17,7 +19,7 @@ MUTATE_EXCLUDE ?= (\.worktrees/|internal/testutil/)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build install uninstall run print test fmt fmt-check vet go-guard lint check tidy clean config config-path mutate mutate-diff coverage coverage-check smoke pre-push hooks init watch-ci
+.PHONY: help build install uninstall run print test fmt fmt-check vet go-guard lint vuln check tidy clean config config-path mutate mutate-diff coverage coverage-check coverage-gate smoke pre-push hooks init watch-ci
 
 # Toolchain: every Go invocation below runs through the project one, resolved by
 # "mise which go", which honours this directory's .mise.toml even when mise's shims
@@ -49,19 +51,26 @@ run: ## Opens the TUI
 print: ## Runs --print mode (no TUI, to check the pipeline)
 	$(GO) run $(PKG) --print
 
-test: ## Full runner: build + vet + gofmt + test with -race
+test: ## Full runner: build + vet + gofmt + test with -race and an atomic coverage profile
 	@$(GO) build ./...
 	@$(GO) vet ./...
 	@fmt_out=$$(gofmt -l $$(git ls-files '*.go')); if [ -n "$$fmt_out" ]; then \
 		echo "gofmt pending in:"; echo "$$fmt_out"; exit 1; \
 	fi
-	$(GO) test -race -count=1 ./...
+	$(GO) test -race -count=1 -covermode=atomic -coverprofile=$(COVER_PROFILE) ./...
 
 fmt: ## Formats the code
 	gofmt -w .
 
-fmt-check: ## Checks gofmt formatting without writing (fails if anything is pending)
-	@out="$$(gofmt -l $$(git ls-files '*.go'))"; \
+# Formatting only: no network, no typecheck, no module download -- about a second,
+# which is why it runs FIRST in `check`, `pre-push` and the CI `Lint` job (as its own
+# step). It is deliberately NOT a prerequisite of `lint`: a linter, toolchain or
+# network break must not be able to hide a formatting break.
+# Scope: tracked AND untracked Go files, minus what .gitignore excludes (.worktrees/
+# included), so a file that is not staged yet is still judged. Never `gofmt -l .`, which
+# does not read .gitignore and would descend into .worktrees/.
+fmt-check: ## Checks gofmt formatting (tracked + untracked Go files, nothing written)
+	@out="$$(gofmt -l $$(git ls-files -co --exclude-standard '*.go'))"; \
 	if [ -n "$$out" ]; then echo "gofmt pending in:"; echo "$$out"; exit 1; fi
 
 vet: ## Analyses the code
@@ -83,13 +92,26 @@ go-guard: ## Fails early when the Go on PATH is not the minor version go.mod pin
 		exit 1; \
 	fi
 
-lint: go-guard vet fmt-check ## go vet + gofmt + golangci-lint (pinned version, always via go run)
+lint: go-guard vet ## go vet + golangci-lint (pinned version, always via go run)
 	@$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
 
-# Local gate equivalent to the CI commit stage: build + lint + test + acceptance
-# smoke on the built artifact. `install` (which copies to ~/.local/bin) is left
-# out on purpose; `make install` is a separate step.
-check: build lint test smoke
+# Dependency vulnerability scan, pinned like the linter. It needs the network (the
+# vulnerability database), which is why CI runs it as its own, NON-required `Vuln`
+# job: an internet outage must not red the required context.
+vuln: ## Scans dependencies for known vulnerabilities (network: the vuln database)
+	@$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
+
+# The commit stage, spelled ONCE. `check` and `pre-push` must run the same steps in
+# the same order -- a second hand-written copy is one more thing that drifts, and a
+# step present in one but missing from the other is exactly how a local green stops
+# predicting a green CI. Order: formatting first (seconds, no network), then the
+# compile/vet gate, the linter, the vulnerability scan, the suite, the acceptance
+# smoke on the built artifact, and the diff-coverage gate last.
+GATE := fmt-check build vet lint vuln test smoke coverage-gate
+
+# Local gate equivalent to the CI commit stage. `install` (which copies to
+# ~/.local/bin) is left out on purpose; `make install` is a separate step.
+check: $(GATE)
 	@echo "check OK"
 
 # Acceptance stage on the built artifact. Never compiles anything itself.
@@ -98,29 +120,19 @@ smoke: build ## Runs the acceptance smoke on the built binary
 
 # The local mirror of the CI commit stage, meant to run BEFORE `git push`.
 #
-# Same stages, same order, same tools as .github/workflows/ci.yml: build the
-# artifact, vet, gofmt, lint, run the whole suite ONCE with the race detector and
-# an atomic coverage profile (so there is no second test run for coverage), smoke
-# the built binary, then gate the diff coverage. If this is green locally, the
-# push should be green; a red one is cheaper here than in CI and never reaches
-# `main`.
+# Same stages, same order, same tools as .github/workflows/ci.yml -- literally the
+# same list as `check` ($(GATE)): formatting, build + vet, lint, vuln, the whole
+# suite ONCE with the race detector and an atomic coverage profile (so there is no
+# second test run for coverage), the acceptance smoke, then the diff-coverage gate.
+# If this is green locally, the push should be green; a red one is cheaper here
+# than in CI and never reaches `main`.
+#
+# `vuln` is part of it even though it needs the network: the CI `Vuln` job is not a
+# required check, so this is where the scan is actually enforced before a push.
 #
 # Deliberately NOT included: mutation (25m in CI; run it manually with
 # `make mutate-diff` when the change touches logic worth attacking).
-pre-push: go-guard
-	@echo "==> build"
-	@$(GO) build -o bin/$(BINARY) $(PKG)
-	@$(GO) build ./...
-	@echo "==> vet + gofmt + lint"
-	@$(GO) vet ./...
-	@out="$(gofmt -l $(git ls-files '*.go'))"; if [ -n "$out" ]; then echo "gofmt pending in:"; echo "$out"; exit 1; fi
-	@$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run
-	@echo "==> test (race + coverage profile)"
-	@$(GO) test -race -count=1 -covermode=atomic -coverprofile=$(COVER_PROFILE) ./...
-	@echo "==> acceptance smoke"
-	@scripts/smoke.sh bin/$(BINARY)
-	@echo "==> coverage gate"
-	@scripts/diff-coverage.sh "$(COVER_PROFILE)" "$(MUTATE_BASE)"
+pre-push: $(GATE)
 	@echo "✓ pre-push green: commit stage + acceptance + coverage"
 
 # One idempotent entry point for a fresh clone: hook wiring plus a toolchain check.
@@ -153,8 +165,12 @@ coverage: ## Coverage profile of the whole suite
 	@$(GO) test -count=1 -covermode=atomic -coverprofile=$(COVER_PROFILE) ./... > /dev/null
 	@echo "profile: $(COVER_PROFILE)"
 
-coverage-check: coverage ## Gate: this change's DIFF at 100% (the total is printed, never enforced)
+# The gate alone, reading the profile `test` already wrote: this is the last step of
+# `check`/`pre-push`, and it must not run the suite a second time to get a profile.
+coverage-gate: ## Enforces the DIFF at 100% from the profile on disk
 	@scripts/diff-coverage.sh "$(COVER_PROFILE)" "$(MUTATE_BASE)"
+
+coverage-check: coverage coverage-gate ## Coverage profile + the DIFF gate, standalone
 
 clean: ## Removes the build artifacts
 	rm -rf bin

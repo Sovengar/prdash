@@ -32,6 +32,9 @@ GH_ACTIONS_APP_ID="${GH_ACTIONS_APP_ID:-15368}"
 # `Build` context would now error here with "expected check 'Build' not found". If you
 # resurrect a separate Build job, put the context back here too -- this array and ci.yml
 # are the two halves of the same fact.
+# `Vuln` is NOT here on purpose: its job reaches the vulnerability database over the
+# network, so a required `Vuln` would block every PR during an outage. It still runs
+# and still reports; it just is not a gate.
 REQUIRED_DEFAULT=(Lint Test "Mutation")
 
 # Labels referenced by .github/dependabot.yml, as "name|colour|description".

@@ -8,7 +8,9 @@ name: CI
 #
 # There is no second "fast" workflow: a push to a branch with no PR must get the
 # same signal as a push to a branch with one. Required check contexts are Lint,
-# Test and Mutation (see scripts/setup-repo-protection.sh).
+# Test and Mutation (see scripts/setup-repo-protection.sh). `Vuln` is deliberately
+# NOT one of them: it reaches the vulnerability database over the network, and a
+# gate that depends on the internet is not a gate.
 on:
   push:
     # Every branch, main included. Tags are excluded here on purpose: release.yml
@@ -47,9 +49,38 @@ jobs:
           cache-dependency-path: |
             go.sum
             Makefile
-      # Same path as `make lint` locally: golangci-lint v2.13.2 via the Makefile.
+      # Formatting first, as its own step and NOT inside `make lint`: one second, no
+      # network, no typecheck. A formatting break is named before the linter can fail
+      # for an unrelated reason, and a linter, toolchain or network break cannot hide it.
+      # Tracked and untracked Go files minus .gitignore (see the Makefile target).
+      - name: Format check
+        run: make fmt-check
+      # Same path as `make lint` locally: go vet + golangci-lint v2.13.2 via the Makefile.
       - name: Lint
         run: make lint
+
+  # Its own job, deliberately: the scan fetches the vulnerability database over the
+  # network, so a database outage would red the required `Lint` check and hide its
+  # result. It is NOT a required context for the same reason; see the header above.
+  # Locally it is a step of `make check` and `make pre-push` (`make vuln` alone).
+  Vuln:
+    name: Vuln
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            Makefile
+      # Same pinned version as the Makefile (v1.1.4), via `go run`.
+      - name: Vulnerability scan
+        run: make vuln
 
   Test:
     name: Test
@@ -105,6 +136,34 @@ jobs:
           echo "diff against the merge-base $merge_base ($base)"
           scripts/diff-coverage.sh coverage.out "$merge_base" \
             | tee -a "$GITHUB_STEP_SUMMARY"
+      # The release set, built HERE and after the gate, from the commit the gate passed.
+      # release.yml downloads this artifact and publishes these bytes; it no longer
+      # rebuilds them, so what is published is what was tested.
+      #
+      # Only the runner's own platform is built: the linux/arm64, darwin/amd64 and
+      # darwin/arm64 targets release.yml used to cross-compile are DROPPED, because
+      # nothing in this pipeline ever executes them. A cross-compiled binary nobody ran
+      # is not a tested artifact, and calling it one would be worse than shipping fewer.
+      - name: Build release set
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          out="dist/prdash_linux_amd64"
+          # CGO off and -trimpath: the same flags the release build used, so the byte
+          # difference against a rebuild is the build id, not the source.
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+            go build -trimpath -ldflags '-s -w' -o "$out" ./cmd/prdash
+          sha256sum "$out"
+      # The name carries the commit: release.yml asks for exactly this artifact of the
+      # successful CI run of the tagged commit. 90 days (the maximum) because the tag
+      # can be cut well after the commit was tested.
+      - name: Upload release artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: prdash-release-${{ github.sha }}
+          path: dist/prdash_linux_amd64
+          if-no-files-found: error
+          retention-days: 90
       # The artifact the run tested, downloadable from the run page: a green Test
       # means there is a binary someone could ship today.
       - name: Upload artifact
